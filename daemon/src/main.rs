@@ -283,6 +283,9 @@ async fn run_utility() -> Result<()> {
     // Create the USB Event Channel..
     let (usb_tx, usb_rx) = mpsc::channel(32);
 
+    // Create the shared tray state snapshot..
+    let tray_state = Arc::new(std::sync::Mutex::new(None));
+
     // Create the TTS Event Channel..
     let (tts_sender, tts_rx) = mpsc::channel(32);
 
@@ -334,6 +337,7 @@ async fn run_utility() -> Result<()> {
         settings.clone(),
         http_settings.clone(),
         file_manager,
+        tray_state.clone(),
     ));
 
     // Wait until the handler is setup
@@ -391,6 +395,9 @@ async fn run_utility() -> Result<()> {
 
         settings_handle: settings.clone(),
         http_settings: http_settings.clone(),
+
+        usb_tx: usb_tx.clone(),
+        tray_state: tray_state.clone(),
     };
 
     // Spawn the general event handler..

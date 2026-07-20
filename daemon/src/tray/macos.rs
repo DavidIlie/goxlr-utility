@@ -11,15 +11,17 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSCellImagePosition, NSEvent, NSEventModifierFlags, NSEventSubtype,
-    NSEventType, NSImage, NSMenu, NSMenuItem, NSRunningApplication, NSStatusBar, NSWorkspace,
+    NSApplicationDelegate, NSCellImagePosition, NSEvent, NSEventModifierFlags,
+    NSEventSubtype, NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSRunningApplication, NSSlider, NSStatusBar, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     NSAutoreleasePool, NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationName,
-    NSPoint, NSSize, NSString, NSTimeInterval,
+    NSPoint, NSRect, NSSize, NSString, NSTimeInterval,
 };
-use std::sync::Arc;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::sleep;
 use std::time::Duration;
 use strum::{Display, EnumIter, IntoEnumIterator};
@@ -27,15 +29,31 @@ use tokio::select;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::sync::oneshot;
 
-use goxlr_ipc::PathTypes;
+use goxlr_ipc::{GoXLRCommand, PathTypes};
+use goxlr_types::{FaderName, MuteState};
 
 use crate::ICON_MAC;
 use crate::events::EventTriggers::Open;
-use crate::events::{DaemonState, EventTriggers};
+use crate::events::{DaemonState, EventTriggers, TraySnapshot};
+use crate::primary_worker::{DeviceCommand, DeviceSender};
 use crate::tray::macos::TrayOption::{
     Configure, OpenPathIcons, OpenPathLogs, OpenPathMicProfiles, OpenPathPresets, OpenPathProfiles,
     OpenPathSamples, Quit,
 };
+
+// Tags for fader label menu items (100..103)
+const FADER_LABEL_TAG_BASE: isize = 100;
+// Tags for slider menu items (110..113)
+const FADER_SLIDER_TAG_BASE: isize = 110;
+// Tag for mute toggle menu item
+const MUTE_TOGGLE_TAG: isize = 200;
+
+// Thread-local storage for slider and label references (only accessed from main thread)
+thread_local! {
+    static SLIDER_REFS: RefCell<Option<[Option<Retained<NSSlider>>; 4]>> = const { RefCell::new(None) };
+    static LABEL_REFS: RefCell<Option<[Option<Retained<NSMenuItem>>; 4]>> = const { RefCell::new(None) };
+    static MUTE_ITEM_REF: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+}
 
 // MacOS is similar to Windows, except it expects the App loop to exist on the main thread..
 pub fn handle_tray(state: DaemonState, tx: Sender<EventTriggers>) -> anyhow::Result<()> {
@@ -167,6 +185,8 @@ impl App {
             p.sender.clone(),
             p.global_tx.clone(),
             p.state.shutdown_blocking.clone(),
+            p.state.usb_tx.clone(),
+            p.state.tray_state.clone(),
         );
         let object = ProtocolObject::from_ref(&*delegate);
         app.setDelegate(Some(object));
@@ -239,6 +259,76 @@ impl App {
             menu.addItem(&sub_menu);
             menu.addItem(&App::get_separator(mtm));
             menu.addItem(&quit);
+
+            // Add volume sliders section
+            menu.addItem(&App::get_separator(mtm));
+
+            let fader_labels = ["Fader A", "Fader B", "Fader C", "Fader D"];
+            let mut slider_array: [Option<Retained<NSSlider>>; 4] = [None, None, None, None];
+            let mut label_array: [Option<Retained<NSMenuItem>>; 4] = [None, None, None, None];
+
+            for (i, fader_label) in fader_labels.iter().enumerate() {
+                // Create label item (disabled, shows channel name and volume %)
+                let label_item = NSMenuItem::new(mtm);
+                let label_title = NSString::from_str(&format!("{}: --", fader_label));
+                label_item.setTitle(&label_title);
+                label_item.setEnabled(false);
+                label_item.setTag(FADER_LABEL_TAG_BASE + i as isize);
+                menu.addItem(&label_item);
+
+                // Create slider item with an embedded NSSlider view
+                let slider_item = NSMenuItem::new(mtm);
+                slider_item.setTag(FADER_SLIDER_TAG_BASE + i as isize);
+
+                let slider = NSSlider::initWithFrame(
+                    NSSlider::alloc(mtm),
+                    NSRect::new(NSPoint::new(20., 0.), NSSize::new(180., 24.)),
+                );
+                slider.setMinValue(0.0);
+                slider.setMaxValue(255.0);
+                slider.setDoubleValue(0.0);
+                slider.setContinuous(true);
+                slider.setTag(i as isize);
+
+                // Set slider action to our delegate
+                unsafe {
+                    slider.setTarget(Some(&*delegate));
+                    slider.setAction(Some(sel!(slider_changed:)));
+                }
+
+                // Wrap slider in a container view for proper menu sizing
+                let container = NSView::initWithFrame(
+                    NSView::alloc(mtm),
+                    NSRect::new(NSPoint::new(0., 0.), NSSize::new(220., 24.)),
+                );
+                container.addSubview(&slider);
+                slider_item.setView(Some(&container));
+                menu.addItem(&slider_item);
+
+                slider_array[i] = Some(slider);
+                label_array[i] = Some(label_item);
+            }
+
+            // Add mute toggle
+            menu.addItem(&App::get_separator(mtm));
+            let mute_item = NSMenuItem::new(mtm);
+            let mute_title = NSString::from_str("Toggle Mic Mute");
+            mute_item.setTitle(&mute_title);
+            mute_item.setTag(MUTE_TOGGLE_TAG);
+            unsafe {
+                mute_item.setTarget(Some(&*delegate));
+                mute_item.setAction(Some(sel!(mute_toggle:)));
+            }
+            menu.addItem(&mute_item);
+
+            // Store references for later updates
+            SLIDER_REFS.with(|r| *r.borrow_mut() = Some(slider_array));
+            LABEL_REFS.with(|r| *r.borrow_mut() = Some(label_array));
+            MUTE_ITEM_REF.with(|r| *r.borrow_mut() = Some(mute_item));
+
+            // Set menu delegate for menuWillOpen
+            let menu_delegate = ProtocolObject::from_ref(&*delegate);
+            menu.setDelegate(Some(menu_delegate));
 
             status.setMenu(Some(&*menu));
         }
@@ -361,6 +451,8 @@ pub(crate) struct State {
     sender: Sender<TrayOption>,
     global_tx: Sender<EventTriggers>,
     shutdown_signal: Arc<AtomicBool>,
+    usb_tx: DeviceSender,
+    tray_state: Arc<StdMutex<Option<TraySnapshot>>>,
 }
 
 define_class! {
@@ -374,6 +466,13 @@ define_class! {
 
     unsafe impl NSApplicationDelegate for UtilityDelegate {}
 
+    unsafe impl NSMenuDelegate for UtilityDelegate {
+        #[unsafe(method(menuWillOpen:))]
+        unsafe fn menu_will_open(&self, _menu: &NSMenu) {
+            self.refresh_tray_controls();
+        }
+    }
+
     impl UtilityDelegate {
         #[unsafe(method(menu_item:))]
         unsafe fn menu_item(&self, item: &NSMenuItem) {
@@ -381,6 +480,74 @@ define_class! {
                 && self.ivars().sender.try_send(option).is_err() {
                     warn!("Failed to send Tray Signal");
                 }
+        }
+
+        #[unsafe(method(slider_changed:))]
+        unsafe fn slider_changed(&self, sender: &NSSlider) {
+            let fader_index = sender.tag() as usize;
+            let volume = sender.doubleValue() as u8;
+
+            let snapshot = if let Ok(lock) = self.ivars().tray_state.lock() {
+                lock.clone()
+            } else {
+                return;
+            };
+
+            if let Some(snapshot) = snapshot
+                && fader_index < 4
+            {
+                let (_, channel, _, _) = &snapshot.faders[fader_index];
+                let serial = snapshot.serial.clone();
+                let channel = *channel;
+
+                let (tx, _rx) = oneshot::channel();
+                let _ = self.ivars().usb_tx.try_send(
+                    DeviceCommand::RunDeviceCommand(
+                        serial,
+                        GoXLRCommand::SetVolume(channel, volume),
+                        tx,
+                    ),
+                );
+
+                // Update the label text
+                let pct = (volume as f64 / 255.0 * 100.0) as u8;
+                let (label, _, _, _) = &snapshot.faders[fader_index];
+                let title = format!("{}: {}%", label, pct);
+                LABEL_REFS.with(|r| {
+                    if let Some(labels) = r.borrow().as_ref()
+                        && let Some(label_item) = &labels[fader_index]
+                    {
+                        label_item.setTitle(&NSString::from_str(&title));
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(mute_toggle:))]
+        unsafe fn mute_toggle(&self, _sender: &NSMenuItem) {
+            let snapshot = if let Ok(lock) = self.ivars().tray_state.lock() {
+                lock.clone()
+            } else {
+                return;
+            };
+
+            if let Some(snapshot) = snapshot {
+                // Toggle mute on fader A (Mic fader)
+                let (_, _, _, current_mute) = &snapshot.faders[0];
+                let new_state = match current_mute {
+                    MuteState::Unmuted => MuteState::MutedToAll,
+                    _ => MuteState::Unmuted,
+                };
+
+                let (tx, _rx) = oneshot::channel();
+                let _ = self.ivars().usb_tx.try_send(
+                    DeviceCommand::RunDeviceCommand(
+                        snapshot.serial.clone(),
+                        GoXLRCommand::SetFaderMuteState(FaderName::A, new_state),
+                        tx,
+                    ),
+                );
+            }
         }
 
         #[unsafe(method(computerWillShutDownNotification:))]
@@ -452,13 +619,94 @@ impl UtilityDelegate {
         sender: Sender<TrayOption>,
         global_tx: Sender<EventTriggers>,
         shutdown_signal: Arc<AtomicBool>,
+        usb_tx: DeviceSender,
+        tray_state: Arc<StdMutex<Option<TraySnapshot>>>,
     ) -> Retained<Self> {
         let delegate = mtm.alloc().set_ivars(State {
             sender,
             global_tx,
             shutdown_signal,
+            usb_tx,
+            tray_state,
         });
 
         unsafe { msg_send![super(delegate), init] }
+    }
+
+    fn refresh_tray_controls(&self) {
+        let snapshot = if let Ok(lock) = self.ivars().tray_state.lock() {
+            lock.clone()
+        } else {
+            return;
+        };
+
+        let fader_names = ["Fader A", "Fader B", "Fader C", "Fader D"];
+
+        if let Some(snapshot) = &snapshot {
+            for i in 0..4 {
+                let (label, _, volume, _) = &snapshot.faders[i];
+                let pct = (*volume as f64 / 255.0 * 100.0) as u8;
+                let title = format!("{} ({}): {}%", fader_names[i], label, pct);
+
+                // Update label
+                LABEL_REFS.with(|r| {
+                    if let Some(labels) = r.borrow().as_ref()
+                        && let Some(label_item) = &labels[i]
+                    {
+                        label_item.setTitle(&NSString::from_str(&title));
+                        label_item.setEnabled(false);
+                    }
+                });
+
+                // Update slider value
+                SLIDER_REFS.with(|r| {
+                    if let Some(sliders) = r.borrow().as_ref()
+                        && let Some(slider) = &sliders[i]
+                    {
+                        slider.setDoubleValue(*volume as f64);
+                        slider.setEnabled(true);
+                    }
+                });
+            }
+
+            // Update mute button text
+            let (_, _, _, mute_state) = &snapshot.faders[0];
+            let mute_text = match mute_state {
+                MuteState::Unmuted => "Mute Mic",
+                _ => "Unmute Mic",
+            };
+            MUTE_ITEM_REF.with(|r| {
+                if let Some(mute_item) = r.borrow().as_ref() {
+                    mute_item.setTitle(&NSString::from_str(mute_text));
+                    mute_item.setEnabled(true);
+                }
+            });
+        } else {
+            // No device connected
+            for i in 0..4 {
+                let title = format!("{}: No Device", fader_names[i]);
+                LABEL_REFS.with(|r| {
+                    if let Some(labels) = r.borrow().as_ref()
+                        && let Some(label_item) = &labels[i]
+                    {
+                        label_item.setTitle(&NSString::from_str(&title));
+                    }
+                });
+                SLIDER_REFS.with(|r| {
+                    if let Some(sliders) = r.borrow().as_ref()
+                        && let Some(slider) = &sliders[i]
+                    {
+                        slider.setDoubleValue(0.0);
+                        slider.setEnabled(false);
+                    }
+                });
+            }
+            MUTE_ITEM_REF.with(|r| {
+                if let Some(mute_item) = r.borrow().as_ref() {
+                    mute_item.setTitle(&NSString::from_str("Toggle Mic Mute"));
+                    mute_item.setEnabled(false);
+                }
+            });
+        }
     }
 }

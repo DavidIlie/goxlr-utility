@@ -1,9 +1,10 @@
 // This file primarily handles 'global' events which may occur inside the daemon from a potential
 // variety of sources, which affect other parts of the daemon.
 
-use crate::primary_worker::DeviceStateChange;
+use crate::primary_worker::{DeviceSender, DeviceStateChange};
 use crate::{SettingsHandle, Shutdown};
 use goxlr_ipc::{HttpSettings, PathTypes};
+use goxlr_types::{ChannelName, MuteState};
 use log::{debug, warn};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -28,6 +29,12 @@ pub enum EventTriggers {
 }
 
 #[derive(Clone)]
+pub struct TraySnapshot {
+    pub serial: String,
+    pub faders: [(String, ChannelName, u8, MuteState); 4],
+}
+
+#[derive(Clone)]
 pub struct DaemonState {
     pub show_tray: Arc<AtomicBool>,
     pub http_settings: HttpSettings,
@@ -41,6 +48,12 @@ pub struct DaemonState {
 
     // Settings Handle..
     pub settings_handle: SettingsHandle,
+
+    // USB command sender (for tray controls)
+    pub usb_tx: DeviceSender,
+
+    // Shared tray state snapshot (read by AppKit main thread)
+    pub tray_state: Arc<std::sync::Mutex<Option<TraySnapshot>>>,
 }
 
 pub async fn spawn_event_handler(

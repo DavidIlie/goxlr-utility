@@ -1,5 +1,5 @@
 use crate::device::Device;
-use crate::events::EventTriggers;
+use crate::events::{EventTriggers, TraySnapshot};
 use crate::files::extract_defaults;
 use crate::firmware::firmware_update::{
     FirmwareMessages, FirmwareRequest, FirmwareUpdateDevice, FirmwareUpdateSettings,
@@ -16,7 +16,7 @@ use goxlr_ipc::{
     FirmwareSource, FirmwareStatus, GoXLRCommand, HardwareStatus, HttpSettings, Locale, PathTypes,
     Paths, SampleFile, UpdateState, UsbProductInformation,
 };
-use goxlr_types::{DeviceType, FirmwareDetails, VersionNumber};
+use goxlr_types::{DeviceType, FaderName, FirmwareDetails, VersionNumber};
 use goxlr_usb::device::base::GoXLRDevice;
 use goxlr_usb::device::{find_devices, from_device, get_version};
 use goxlr_usb::{PID_GOXLR_FULL, PID_GOXLR_MINI};
@@ -26,6 +26,7 @@ use reqwest::{ClientBuilder, StatusCode};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast::Sender as BroadcastSender;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -78,6 +79,7 @@ pub async fn spawn_usb_handler(
     settings: SettingsHandle,
     http_settings: HttpSettings,
     mut file_manager: FileManager,
+    tray_state: Arc<Mutex<Option<TraySnapshot>>>,
 ) {
     let mut firmware_version = None;
 
@@ -647,6 +649,33 @@ pub async fn spawn_usb_handler(
 
             // Send the patch to the tokio broadcaster, for handling by clients..
             daemon_status = new_status;
+        }
+
+        // Update the tray snapshot from the current daemon status
+        if let Some((serial, mixer)) = daemon_status.mixers.iter().next() {
+            let fader_names = [FaderName::A, FaderName::B, FaderName::C, FaderName::D];
+            let mut faders = [
+                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
+                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
+                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
+                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
+            ];
+            for (i, fname) in fader_names.iter().enumerate() {
+                let fs = &mixer.fader_status[*fname];
+                let channel = fs.channel;
+                let volume = mixer.levels.volumes[channel];
+                let mute_state = fs.mute_state;
+                faders[i] = (format!("{}", channel), channel, volume, mute_state);
+            }
+            let snapshot = TraySnapshot {
+                serial: serial.clone(),
+                faders,
+            };
+            if let Ok(mut lock) = tray_state.lock() {
+                *lock = Some(snapshot);
+            }
+        } else if let Ok(mut lock) = tray_state.lock() {
+            *lock = None;
         }
     }
 }
