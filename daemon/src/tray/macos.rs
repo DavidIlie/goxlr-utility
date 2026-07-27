@@ -11,13 +11,13 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSCellImagePosition, NSEvent, NSEventModifierFlags,
-    NSEventSubtype, NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSRunningApplication, NSSlider, NSStatusBar, NSView, NSWorkspace,
+    NSApplicationDelegate, NSCellImagePosition, NSEvent, NSEventModifierFlags, NSEventSubtype,
+    NSEventType, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSRunningApplication, NSSlider,
+    NSStatusBar, NSStatusItem, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     NSAutoreleasePool, NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationName,
-    NSPoint, NSRect, NSSize, NSString, NSTimeInterval,
+    NSPoint, NSRect, NSSize, NSString, NSTimeInterval, NSTimer,
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::sync::oneshot;
 
 use goxlr_ipc::{GoXLRCommand, PathTypes};
-use goxlr_types::{FaderName, MuteState};
+use goxlr_types::{ChannelName, FaderName, MuteState};
 
 use crate::ICON_MAC;
 use crate::events::EventTriggers::Open;
@@ -45,6 +45,8 @@ use crate::tray::macos::TrayOption::{
 const FADER_LABEL_TAG_BASE: isize = 100;
 // Tags for slider menu items (110..113)
 const FADER_SLIDER_TAG_BASE: isize = 110;
+// Tag for the headphones output slider
+const HEADPHONE_SLIDER_TAG: isize = 120;
 // Tag for mute toggle menu item
 const MUTE_TOGGLE_TAG: isize = 200;
 
@@ -52,6 +54,8 @@ const MUTE_TOGGLE_TAG: isize = 200;
 thread_local! {
     static SLIDER_REFS: RefCell<Option<[Option<Retained<NSSlider>>; 4]>> = const { RefCell::new(None) };
     static LABEL_REFS: RefCell<Option<[Option<Retained<NSMenuItem>>; 4]>> = const { RefCell::new(None) };
+    static HEADPHONE_SLIDER_REF: RefCell<Option<Retained<NSSlider>>> = const { RefCell::new(None) };
+    static HEADPHONE_LABEL_REF: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static MUTE_ITEM_REF: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
 }
 
@@ -179,18 +183,6 @@ impl App {
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         app.activateIgnoringOtherApps(true);
 
-        // Setting the App Delegate..
-        let delegate = UtilityDelegate::new(
-            mtm,
-            p.sender.clone(),
-            p.global_tx.clone(),
-            p.state.shutdown_blocking.clone(),
-            p.state.usb_tx.clone(),
-            p.state.tray_state.clone(),
-        );
-        let object = ProtocolObject::from_ref(&*delegate);
-        app.setDelegate(Some(object));
-
         let status = if p.show_tray.load(Ordering::Relaxed) {
             debug!("Spawning Tray..");
             let status = NSStatusBar::systemStatusBar().statusItemWithLength(-1.);
@@ -207,10 +199,31 @@ impl App {
                 }
             }
 
+            let has_device = p
+                .state
+                .tray_state
+                .lock()
+                .map(|snapshot| snapshot.is_some())
+                .unwrap_or(false);
+            status.setVisible(has_device);
+
             Some(status)
         } else {
             None
         };
+
+        // Setting the App Delegate..
+        let delegate = UtilityDelegate::new(
+            mtm,
+            p.sender.clone(),
+            p.global_tx.clone(),
+            p.state.shutdown_blocking.clone(),
+            p.state.usb_tx.clone(),
+            p.state.tray_state.clone(),
+            status.clone(),
+        );
+        let object = ProtocolObject::from_ref(&*delegate);
+        app.setDelegate(Some(object));
 
         // Ok, lets add some items to the tray :)
         if let Some(status) = status {
@@ -309,6 +322,37 @@ impl App {
                 label_array[i] = Some(label_item);
             }
 
+            // Headphones is an output channel rather than a hardware fader. A zero volume is
+            // effectively muted, so exposing its volume also provides the expected unmute control.
+            menu.addItem(&App::get_separator(mtm));
+            let headphone_label = NSMenuItem::new(mtm);
+            headphone_label.setTitle(&NSString::from_str("Headphones: --"));
+            headphone_label.setEnabled(false);
+            menu.addItem(&headphone_label);
+
+            let headphone_slider_item = NSMenuItem::new(mtm);
+            let headphone_slider = NSSlider::initWithFrame(
+                NSSlider::alloc(mtm),
+                NSRect::new(NSPoint::new(20., 0.), NSSize::new(180., 24.)),
+            );
+            headphone_slider.setMinValue(0.0);
+            headphone_slider.setMaxValue(255.0);
+            headphone_slider.setDoubleValue(0.0);
+            headphone_slider.setContinuous(true);
+            headphone_slider.setTag(HEADPHONE_SLIDER_TAG);
+            unsafe {
+                headphone_slider.setTarget(Some(&*delegate));
+                headphone_slider.setAction(Some(sel!(headphone_slider_changed:)));
+            }
+
+            let headphone_container = NSView::initWithFrame(
+                NSView::alloc(mtm),
+                NSRect::new(NSPoint::new(0., 0.), NSSize::new(220., 24.)),
+            );
+            headphone_container.addSubview(&headphone_slider);
+            headphone_slider_item.setView(Some(&headphone_container));
+            menu.addItem(&headphone_slider_item);
+
             // Add mute toggle
             menu.addItem(&App::get_separator(mtm));
             let mute_item = NSMenuItem::new(mtm);
@@ -324,6 +368,8 @@ impl App {
             // Store references for later updates
             SLIDER_REFS.with(|r| *r.borrow_mut() = Some(slider_array));
             LABEL_REFS.with(|r| *r.borrow_mut() = Some(label_array));
+            HEADPHONE_SLIDER_REF.with(|r| *r.borrow_mut() = Some(headphone_slider));
+            HEADPHONE_LABEL_REF.with(|r| *r.borrow_mut() = Some(headphone_label));
             MUTE_ITEM_REF.with(|r| *r.borrow_mut() = Some(mute_item));
 
             // Set menu delegate for menuWillOpen
@@ -331,6 +377,16 @@ impl App {
             menu.setDelegate(Some(menu_delegate));
 
             status.setMenu(Some(&*menu));
+
+            unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    1.0,
+                    &delegate,
+                    sel!(refresh_status_item:),
+                    None,
+                    true,
+                );
+            }
         }
 
         // Before we run, register with the observer to see if shutdown is going to happen..
@@ -453,6 +509,7 @@ pub(crate) struct State {
     shutdown_signal: Arc<AtomicBool>,
     usb_tx: DeviceSender,
     tray_state: Arc<StdMutex<Option<TraySnapshot>>>,
+    status_item: Option<Retained<NSStatusItem>>,
 }
 
 define_class! {
@@ -480,6 +537,11 @@ define_class! {
                 && self.ivars().sender.try_send(option).is_err() {
                     warn!("Failed to send Tray Signal");
                 }
+        }
+
+        #[unsafe(method(refresh_status_item:))]
+        unsafe fn refresh_status_item(&self, _timer: &NSTimer) {
+            self.refresh_status_item_visibility();
         }
 
         #[unsafe(method(slider_changed:))]
@@ -518,6 +580,32 @@ define_class! {
                         && let Some(label_item) = &labels[fader_index]
                     {
                         label_item.setTitle(&NSString::from_str(&title));
+                    }
+                });
+            }
+        }
+
+        #[unsafe(method(headphone_slider_changed:))]
+        unsafe fn headphone_slider_changed(&self, sender: &NSSlider) {
+            let volume = sender.doubleValue() as u8;
+            let snapshot = if let Ok(lock) = self.ivars().tray_state.lock() {
+                lock.clone()
+            } else {
+                return;
+            };
+
+            if let Some(snapshot) = snapshot {
+                let (tx, _rx) = oneshot::channel();
+                let _ = self.ivars().usb_tx.try_send(DeviceCommand::RunDeviceCommand(
+                    snapshot.serial,
+                    GoXLRCommand::SetVolume(ChannelName::Headphones, volume),
+                    tx,
+                ));
+
+                let pct = (volume as f64 / 255.0 * 100.0) as u8;
+                HEADPHONE_LABEL_REF.with(|r| {
+                    if let Some(label) = r.borrow().as_ref() {
+                        label.setTitle(&NSString::from_str(&format!("Headphones: {}%", pct)));
                     }
                 });
             }
@@ -621,6 +709,7 @@ impl UtilityDelegate {
         shutdown_signal: Arc<AtomicBool>,
         usb_tx: DeviceSender,
         tray_state: Arc<StdMutex<Option<TraySnapshot>>>,
+        status_item: Option<Retained<NSStatusItem>>,
     ) -> Retained<Self> {
         let delegate = mtm.alloc().set_ivars(State {
             sender,
@@ -628,6 +717,7 @@ impl UtilityDelegate {
             shutdown_signal,
             usb_tx,
             tray_state,
+            status_item,
         });
 
         unsafe { msg_send![super(delegate), init] }
@@ -681,6 +771,22 @@ impl UtilityDelegate {
                     mute_item.setEnabled(true);
                 }
             });
+
+            let headphone_pct = (snapshot.headphone_volume as f64 / 255.0 * 100.0) as u8;
+            HEADPHONE_LABEL_REF.with(|r| {
+                if let Some(label) = r.borrow().as_ref() {
+                    label.setTitle(&NSString::from_str(&format!(
+                        "Headphones: {}%",
+                        headphone_pct
+                    )));
+                }
+            });
+            HEADPHONE_SLIDER_REF.with(|r| {
+                if let Some(slider) = r.borrow().as_ref() {
+                    slider.setDoubleValue(snapshot.headphone_volume as f64);
+                    slider.setEnabled(true);
+                }
+            });
         } else {
             // No device connected
             for i in 0..4 {
@@ -707,6 +813,32 @@ impl UtilityDelegate {
                     mute_item.setEnabled(false);
                 }
             });
+            HEADPHONE_LABEL_REF.with(|r| {
+                if let Some(label) = r.borrow().as_ref() {
+                    label.setTitle(&NSString::from_str("Headphones: No Device"));
+                }
+            });
+            HEADPHONE_SLIDER_REF.with(|r| {
+                if let Some(slider) = r.borrow().as_ref() {
+                    slider.setDoubleValue(0.0);
+                    slider.setEnabled(false);
+                }
+            });
+        }
+    }
+
+    fn refresh_status_item_visibility(&self) {
+        let has_device = self
+            .ivars()
+            .tray_state
+            .lock()
+            .map(|snapshot| snapshot.is_some())
+            .unwrap_or(false);
+
+        if let Some(status_item) = &self.ivars().status_item
+            && status_item.isVisible() != has_device
+        {
+            status_item.setVisible(has_device);
         }
     }
 }

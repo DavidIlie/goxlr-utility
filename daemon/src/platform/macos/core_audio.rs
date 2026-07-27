@@ -145,11 +145,18 @@ pub fn create_aggregate_device(channel: String, device: &CoreAudioDevice) -> Res
         bail!("Create Aggregate Error Getting Size: {}", status);
     }
 
-    // We'll use the UID of the physical device as part of the aggregate's UID
+    // Do not use the physical CoreAudio UID here. USB audio UIDs contain the USB
+    // location ID, so they change when a GoXLR is moved to another port. Apps
+    // such as Loopback persist this aggregate UID and would otherwise lose their
+    // source on every port change.
+    //
+    // The display name is stable for a given GoXLR model. A channel suffix keeps
+    // each aggregate distinct. This also preserves the existing per-device
+    // naming behaviour for the normal (single GoXLR) setup.
     let uid = format!(
         "{}::{}::{}",
         AGGREGATE_PREFIX,
-        device.uid,
+        stable_uid_component(&device.display_name),
         channel.replace(' ', "")
     );
 
@@ -198,6 +205,19 @@ pub fn create_aggregate_device(channel: String, device: &CoreAudioDevice) -> Res
     }
 
     Ok(device_id)
+}
+
+fn stable_uid_component(value: &str) -> String {
+    let component: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .collect();
+
+    if component.is_empty() {
+        "GoXLR".to_owned()
+    } else {
+        component
+    }
 }
 
 pub fn destroy_aggregate_device(aggregate: AudioDeviceID) -> Result<()> {

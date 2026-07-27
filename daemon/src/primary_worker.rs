@@ -655,10 +655,30 @@ pub async fn spawn_usb_handler(
         if let Some((serial, mixer)) = daemon_status.mixers.iter().next() {
             let fader_names = [FaderName::A, FaderName::B, FaderName::C, FaderName::D];
             let mut faders = [
-                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
-                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
-                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
-                (String::new(), goxlr_types::ChannelName::Mic, 0u8, goxlr_types::MuteState::Unmuted),
+                (
+                    String::new(),
+                    goxlr_types::ChannelName::Mic,
+                    0u8,
+                    goxlr_types::MuteState::Unmuted,
+                ),
+                (
+                    String::new(),
+                    goxlr_types::ChannelName::Mic,
+                    0u8,
+                    goxlr_types::MuteState::Unmuted,
+                ),
+                (
+                    String::new(),
+                    goxlr_types::ChannelName::Mic,
+                    0u8,
+                    goxlr_types::MuteState::Unmuted,
+                ),
+                (
+                    String::new(),
+                    goxlr_types::ChannelName::Mic,
+                    0u8,
+                    goxlr_types::MuteState::Unmuted,
+                ),
             ];
             for (i, fname) in fader_names.iter().enumerate() {
                 let fs = &mixer.fader_status[*fname];
@@ -670,6 +690,7 @@ pub async fn spawn_usb_handler(
             let snapshot = TraySnapshot {
                 serial: serial.clone(),
                 faders,
+                headphone_volume: mixer.levels.volumes[goxlr_types::ChannelName::Headphones],
             };
             if let Ok(mut lock) = tray_state.lock() {
                 *lock = Some(snapshot);

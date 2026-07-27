@@ -32,6 +32,7 @@ pub enum EventTriggers {
 pub struct TraySnapshot {
     pub serial: String,
     pub faders: [(String, ChannelName, u8, MuteState); 4],
+    pub headphone_volume: u8,
 }
 
 #[derive(Clone)]
